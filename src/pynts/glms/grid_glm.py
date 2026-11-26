@@ -7,8 +7,8 @@ from joblib import Parallel, delayed
 from numba import njit
 from numpy.typing import ArrayLike
 from scipy.optimize import minimize
-from scipy.special import xlogy
-from sklearn.base import BaseEstimator, RegressorMixin, TransformerMixin
+from scipy.special import logsumexp, xlogy
+from sklearn.base import BaseEstimator, RegressorMixin, TransformerMixin, clone
 from sklearn.model_selection import KFold, ParameterGrid
 from sklearn.pipeline import Pipeline
 
@@ -42,7 +42,7 @@ def _log_gaussian_lattice(
     return output
 
 
-class GaussianGridBasis(BaseEstimator, TransformerMixin):
+class GaussianGridBasis2D(BaseEstimator, TransformerMixin):
     """A periodic Gaussian lattice with shared field amplitudes."""
 
     def __init__(
@@ -95,6 +95,52 @@ class GaussianGridBasis(BaseEstimator, TransformerMixin):
     @property
     def n_features_out_(self) -> int:
         return 1
+
+
+class GaussianGridBasis1D(BaseEstimator, TransformerMixin):
+    """A periodic Gaussian lattice along a track."""
+
+    def __init__(
+        self,
+        field_spacing: float = 40.0,
+        field_width: float = 6.0,
+        phase: float = 0.0,
+    ) -> None:
+        self.field_spacing = field_spacing
+        self.field_width = field_width
+        self.phase = phase
+
+    def fit(
+        self,
+        X: np.ndarray,
+        y: np.ndarray | None = None,
+    ) -> Self:
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=float)
+        position = X if X.ndim == 1 else X[:, 0]
+
+        coordinates = position / self.field_spacing - self.phase
+        coordinates -= np.floor(coordinates + 0.5)
+
+        width_ratio = self.field_width / self.field_spacing
+        radius = int(np.ceil(8 * width_ratio)) + 1
+        centers = np.arange(-radius, radius + 1)
+        distances = coordinates[:, None] - centers
+
+        return logsumexp(
+            -0.5 * (distances / width_ratio) ** 2,
+            axis=1,
+            keepdims=True,
+        )
+
+    @property
+    def n_features_out_(self) -> int:
+        return 1
+
+
+GridBasis = GaussianGridBasis1D | GaussianGridBasis2D
 
 
 class GaussianGridPoissonRegressor(RegressorMixin, BaseEstimator):
@@ -154,9 +200,9 @@ class GaussianGridPoissonRegressor(RegressorMixin, BaseEstimator):
         return self.background_ + self.amplitude_ * tuning
 
 
-def get_gaussian_grid_basis(
+def get_gaussian_grid_basis_2D(
     bounds: ArrayLike,
-) -> tuple[GaussianGridBasis, dict[str, ArrayLike]]:
+) -> tuple[GaussianGridBasis2D, dict[str, ArrayLike]]:
     """Create the Gaussian basis and its parameter grid."""
     bounds = np.asarray(bounds, dtype=float)
     scale = float(np.max(bounds[:, 1] - bounds[:, 0]))
@@ -168,7 +214,22 @@ def get_gaussian_grid_basis(
         "basis__phase_u": np.arange(3) / 3,
         "basis__phase_v": np.arange(3) / 3,
     }
-    return GaussianGridBasis(), hyperparams
+    return GaussianGridBasis2D(), hyperparams
+
+
+def get_gaussian_grid_basis_1D(
+    bounds: ArrayLike,
+) -> tuple[GaussianGridBasis1D, dict[str, ArrayLike]]:
+    """Create a track basis and its parameter grid."""
+    lower, upper = np.asarray(bounds, dtype=float).reshape(2)
+    length = float(upper - lower)
+
+    hyperparams = {
+        "basis__field_spacing": np.linspace(0.2 * length, 0.8 * length, 7),
+        "basis__field_width": length * np.array([0.03, 0.06, 0.09]),
+        "basis__phase": np.arange(6) / 6,
+    }
+    return GaussianGridBasis1D(), hyperparams
 
 
 def _score_grid_candidate(
@@ -177,12 +238,13 @@ def _score_grid_candidate(
     params: dict[str, float],
     folds: list[tuple[np.ndarray, np.ndarray]],
     score: ScoreFunction,
+    basis: GridBasis,
 ) -> float:
     """Evaluate one basis across fixed CV folds."""
-    basis = GaussianGridBasis(
+    candidate = clone(basis).set_params(
         **{key.removeprefix("basis__"): value for key, value in params.items()}
     )
-    features = basis.transform(X)
+    features = candidate.transform(X)
     scores = []
 
     for train, validation in folds:
@@ -200,8 +262,17 @@ def _zoom_grid(
     level: int = 1,
 ) -> dict[str, list[float]]:
     """Build a finer neighborhood around one candidate."""
-    phase_names = {"basis__phase_u", "basis__phase_v"}
-    positive_names = {"basis__field_spacing", "basis__width_ratio"}
+    phase_names = {
+        "basis__phase",
+        "basis__phase_u",
+        "basis__phase_v",
+    }
+    positive_names = {
+        "basis__field_spacing",
+        "basis__field_width",
+        "basis__width_ratio",
+    }
+
     grid = {}
 
     for name, values in hyperparams.items():
@@ -252,9 +323,13 @@ def search_gaussian_grid(
     n_jobs: int,
     score: ScoreFunction,
     *,
+    basis: GridBasis | None = None,
     beam_width: int = 2,
 ) -> tuple[Pipeline, float]:
-    """Refine several promising candidates and refit the best."""
+    """Refine promising candidates and refit the best."""
+    if basis is None:
+        basis = GaussianGridBasis2D()
+
     folds = list(KFold(n_splits=2).split(X))
     names = sorted(hyperparams)
     scores: dict[tuple[float, ...], float] = {}
@@ -263,16 +338,19 @@ def search_gaussian_grid(
         grids: list[dict[str, ArrayLike]],
     ) -> list[dict[str, float]]:
         candidates = {}
+
         for grid in grids:
             for params in ParameterGrid(grid):
                 key = tuple(float(params[name]) for name in names)
                 if key not in scores:
                     candidates[key] = dict(zip(names, key))
+
         results = Parallel(n_jobs=n_jobs)(
-            delayed(_score_grid_candidate)(X, y, params, folds, score)
+            delayed(_score_grid_candidate)(X, y, params, folds, score, basis)
             for params in candidates.values()
         )
         scores.update(zip(candidates, results))
+
         best_keys = sorted(
             scores,
             key=lambda key: -np.inf if np.isnan(scores[key]) else scores[key],
@@ -285,26 +363,34 @@ def search_gaussian_grid(
         beam = evaluate(
             [_zoom_grid(params, hyperparams, level=level) for params in beam]
         )
+
     best_params = beam[0]
     best_key = tuple(best_params[name] for name in names)
 
-    (
-        best_params["basis__orientation"],
-        best_params["basis__phase_u"],
-        best_params["basis__phase_v"],
-    ) = normalize_grid_orientation(
-        best_params["basis__orientation"],
-        best_params["basis__phase_u"],
-        best_params["basis__phase_v"],
+    best_basis = clone(basis).set_params(
+        **{key.removeprefix("basis__"): value for key, value in best_params.items()}
     )
+
+    if isinstance(best_basis, GaussianGridBasis2D):
+        orientation, phase_u, phase_v = normalize_grid_orientation(
+            best_basis.orientation,
+            best_basis.phase_u,
+            best_basis.phase_v,
+        )
+        best_basis.set_params(
+            orientation=orientation,
+            phase_u=phase_u,
+            phase_v=phase_v,
+        )
+    else:
+        best_basis.set_params(phase=best_basis.phase % 1.0)
 
     model = Pipeline(
         [
-            ("basis", GaussianGridBasis()),
+            ("basis", best_basis),
             ("glm", GaussianGridPoissonRegressor()),
         ]
     )
-    model.set_params(**best_params)
     model.fit(X, y)
 
     return model, scores[best_key]
@@ -318,17 +404,25 @@ def make_shuffled_grid_models(
     """Randomize phases while preserving fitted background and amplitude."""
     rng = np.random.default_rng(random_state)
     basis = model.named_steps["basis"]
-    fitted_phase = np.array([basis.phase_u, basis.phase_v]) % 1.0
+    phase_names = (
+        ("phase",) if isinstance(basis, GaussianGridBasis1D) else ("phase_u", "phase_v")
+    )
+    fitted_phase = np.array([getattr(basis, name) for name in phase_names]) % 1.0
+
     models = []
     while len(models) < n_shuffles:
-        phase = rng.random(2)
+        phase = rng.random(len(phase_names))
         difference = (phase - fitted_phase + 0.5) % 1.0 - 0.5
         if np.allclose(difference, 0.0, atol=1e-8, rtol=0.0):
             continue
+
         shuffled = deepcopy(model)
         shuffled.set_params(
-            basis__phase_u=float(phase[0]),
-            basis__phase_v=float(phase[1]),
+            **{
+                f"basis__{name}": float(value)
+                for name, value in zip(phase_names, phase)
+            }
         )
         models.append(shuffled)
+
     return models

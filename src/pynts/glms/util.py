@@ -11,7 +11,6 @@ from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.pipeline import Pipeline
 
 from pynts.bounds import apply_variable_bounds
-from pynts.glms.grid_glm import get_gaussian_grid_basis
 from pynts.util import interpolate
 
 FANCY_LABELS = {
@@ -134,9 +133,6 @@ def get_basis(
             bounds=bounds[0],
         ).to_transformer()
         return basis, {}
-
-    if var == "grid_gauss":
-        return get_gaussian_grid_basis(bounds)
 
     if var == "grid":
         hyperparams = {

@@ -13,6 +13,9 @@ from sklearn.pipeline import Pipeline
 
 from pynts.bounds import get_variable_bounds
 from pynts.glms.grid_glm import (
+    GaussianGridBasis1D,
+    get_gaussian_grid_basis_1D,
+    get_gaussian_grid_basis_2D,
     make_shuffled_grid_models,
     search_gaussian_grid,
 )
@@ -38,19 +41,24 @@ def _select_model(
     n_jobs: int,
     random_state: int | None = 0,
 ) -> tuple[Pipeline, float]:
-    """Select hyperparameters using a projection-independent search space."""
-    ranges = true_bounds[:, 1] - true_bounds[:, 0]
-    basis, hyperparams = get_basis(basis_name, bounds=true_bounds, ranges=ranges)
     if basis_name == "grid_gauss":
+        factories = {
+            1: get_gaussian_grid_basis_1D,
+            2: get_gaussian_grid_basis_2D,
+        }
+        basis, hyperparams = factories[len(true_bounds)](true_bounds)
         return search_gaussian_grid(
             X,
             y,
             hyperparams,
             n_jobs,
             score=poisson_loglik_score,
+            basis=basis,
         )
-    else:
-        hyperparams["glm__alpha"] = [0.00001, 0.0001, 0.001, 0.01]
+
+    ranges = true_bounds[:, 1] - true_bounds[:, 0]
+    basis, hyperparams = get_basis(basis_name, bounds=true_bounds, ranges=ranges)
+    hyperparams["glm__alpha"] = [0.00001, 0.0001, 0.001, 0.01]
 
     model = Pipeline(
         [
@@ -162,11 +170,7 @@ def fit_glm(
         axis=1,
     )
 
-    splits = (
-        epoch.split((epoch.tot_length() - 0.01) / 20)
-        if session.get("trials") is None
-        else session["trials"]
-    )
+    splits = epoch.split((epoch.tot_length() - 0.01) / 20)
 
     def moving_mask(ep: nap.IntervalSet) -> np.ndarray:
         moving_epoch = ep.intersect(session["moving"])
@@ -245,47 +249,84 @@ def fit_glm(
             )
 
         # Grid params
-        if force_basis in ("grid", "grid_gauss"):
+        if force_basis == "grid":
             fitted_basis = best_model.named_steps["basis"]
-            fields = ["orientation", "field_spacing"]
-
-            if force_basis == "grid_gauss":
-                sigma = fitted_basis.width_ratio * fitted_basis.field_spacing
-                result["field_size"] = float(2 * np.sqrt(2 * np.log(2)) * sigma)
-                fields.extend(["width_ratio", "phase_u", "phase_v"])
-
-            for field in fields:
+            for field in ("orientation", "field_spacing"):
                 result[field] = getattr(fitted_basis, field)
+
+    if force_basis == "grid_gauss":
+        fitted_basis = best_model.named_steps["basis"]
+        result.update(fitted_basis.get_params(deep=False))
+
+        if isinstance(fitted_basis, GaussianGridBasis1D):
+            sigma = fitted_basis.field_width
+            lower, upper = bounds[0]
+            spacing = fitted_basis.field_spacing
+            phase = fitted_basis.phase
+
+            first = int(np.ceil(lower / spacing - phase))
+            last = int(np.floor(upper / spacing - phase))
+            result["n_fields"] = max(0, last - first + 1)
+        else:
+            sigma = fitted_basis.width_ratio * fitted_basis.field_spacing
+
+        result["field_size"] = float(2 * np.sqrt(2 * np.log(2)) * sigma)
 
     if plot:
         import matplotlib.pyplot as plt
 
         resolution = 2.5
-        edges = [
-            np.linspace(
-                lower,
-                upper,
-                max(1, int(np.ceil((upper - lower) / resolution))) + 1,
+        if len(correlates) == 1:
+            lower, upper = bounds[0]
+            n_bins = max(1, int(np.ceil((upper - lower) / resolution)))
+            edges = np.linspace(lower, upper, n_bins + 1)
+            centers = (edges[:-1] + edges[1:]) / 2
+
+            tc = nap.compute_tuning_curves(
+                cluster,
+                session[correlates[0]],
+                bins=[edges],
             )
-            for lower, upper in bounds
-        ]
+            tc = gaussian_filter_nan(tc, 2, keep=True)
+            positions = np.linspace(lower, upper, n_bins)
 
-        tc = nap.compute_tuning_curves(
-            cluster,
-            np.stack([session[v] for v in correlates], axis=1),
-            bins=edges,
-        )
-        tc = gaussian_filter_nan(tc, [2] * len(correlates), keep=True)
+            fitted_rate = best_model.predict(positions[:, None]) / bin_size_sec
+            fig, ax = plt.subplots(figsize=(6, 3), constrained_layout=True)
+            ax.plot(centers, tc.values[0], label="Observed")
+            ax.plot(positions, fitted_rate, label="Fitted")
+            ax.set(
+                xlabel=correlates[0],
+                ylabel="Firing rate (Hz)",
+                xlim=(lower, upper),
+            )
+            ax.legend()
+            plt.show()
+        else:
+            edges = [
+                np.linspace(
+                    lower,
+                    upper,
+                    max(1, int(np.ceil((upper - lower) / resolution))) + 1,
+                )
+                for lower, upper in bounds
+            ]
 
-        _, axs = plt.subplots(
-            1,
-            2,
-            figsize=(6, 3),
-            constrained_layout=True,
-        )
-        plot_glm_fit(axs, tc, session, bin_size_sec, best_model)
-        axs[0].set_title("Observed")
-        axs[1].set_title("Fitted")
-        plt.show()
+            tc = nap.compute_tuning_curves(
+                cluster,
+                np.stack([session[v] for v in correlates], axis=1),
+                bins=edges,
+            )
+            tc = gaussian_filter_nan(tc, [2] * len(correlates), keep=True)
+
+            _, axs = plt.subplots(
+                1,
+                2,
+                figsize=(6, 3),
+                constrained_layout=True,
+            )
+            plot_glm_fit(axs, tc, session, bin_size_sec, best_model)
+            axs[0].set_title("Observed")
+            axs[1].set_title("Fitted")
+            plt.show()
 
     return result

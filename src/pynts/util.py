@@ -43,28 +43,70 @@ def interpolate(
     )
 
 
-def interpolate_nans(tsd, pkind="cubic"):
+import numpy as np
+import pynapple as nap
+from scipy.interpolate import interp1d
+
+
+def interpolate_nans(
+    tsd: nap.Tsd | nap.TsdFrame,
+    pkind: str = "linear",
+    *,
+    var: str | None = None,
+    unsigned: bool | None = None,
+) -> nap.Tsd | nap.TsdFrame:
+    """Fill missing values; H and T are circular variables in radians."""
     times = tsd.times()
-    arr = tsd.values
-    """
-     Interpolates data to fill nan values
+    values = np.asarray(tsd.values, dtype=float)
+    is_frame = isinstance(tsd, nap.TsdFrame)
+    values = values.copy() if is_frame else values[:, None].copy()
+    circular = var in {"H", "T"}
 
-     Parameters:
-         padata : nd array
-             source data with np.NaN values
+    for column in range(values.shape[1]):
+        finite_values = values[np.isfinite(values[:, column]), column]
+        use_unsigned = not np.any(finite_values < 0) if unsigned is None else unsigned
 
-     Returns:
-         nd array
-             resulting data with interpolated values instead of nans
-     """
-    aindexes = np.arange(arr.shape[0])
-    (agood_indexes,) = np.where(np.isfinite(arr))
-    f = interp1d(
-        agood_indexes,
-        arr[agood_indexes],
-        bounds_error=False,
-        copy=False,
-        fill_value="extrapolate",
-        kind=pkind,
+        for start, end in tsd.time_support.values:
+            indices = np.flatnonzero((times >= start) & (times <= end))
+            t = times[indices]
+            y = values[indices, column]
+            valid = np.isfinite(y)
+
+            if valid.all() or valid.sum() < 2:
+                continue
+
+            def evaluate(samples: np.ndarray) -> np.ndarray:
+                return interp1d(
+                    t[valid],
+                    samples,
+                    kind=pkind,
+                    bounds_error=False,
+                    fill_value="extrapolate",
+                    assume_sorted=True,
+                )(t[~valid])
+
+            if circular:
+                filled = np.arctan2(
+                    evaluate(np.sin(y[valid])),
+                    evaluate(np.cos(y[valid])),
+                )
+                if use_unsigned:
+                    filled %= 2 * np.pi
+            else:
+                filled = evaluate(y[valid])
+
+            values[indices[~valid], column] = filled
+
+    if is_frame:
+        return nap.TsdFrame(
+            t=times,
+            d=values,
+            columns=tsd.columns,
+            time_support=tsd.time_support,
+        )
+
+    return nap.Tsd(
+        t=times,
+        d=values[:, 0],
+        time_support=tsd.time_support,
     )
-    return nap.Tsd(d=f(aindexes), t=times)
