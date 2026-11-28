@@ -193,7 +193,7 @@ def fit_slice_rate(
     }
 
 
-def fit_grid_slice(
+def compute_grid_slice(
     session: dict,
     session_type: str,
     cluster: nap.TsGroup,
