@@ -1,3 +1,4 @@
+from .grid_slice import compute_grid_slice
 from .grid_score import classify_grid_score, compute_grid_score
 from .hd_information import classify_hd_information, compute_hd_information
 from .hd_mvl import classify_hd_mvl, compute_hd_mvl

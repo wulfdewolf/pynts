@@ -7,22 +7,29 @@ import pynapple as nap
 from numba import njit
 from numpy.typing import ArrayLike
 from scipy.ndimage import rotate
-from scipy.signal import correlate
 from scipy.stats import circmean
 from skimage.feature.peak import peak_local_max
 
+from pynts.glms.util import count_fields_from_rate
 from pynts.smoothing import apply_smoothing
 
 
-def classify_grid_score(grid_info, null_distribution, alpha=0.05):
-    return {
-        "sig": grid_info["grid_score"]
-        > np.nanpercentile(null_distribution["grid_score"], 100 * (1 - alpha)),
-        "p_val": (
-            np.nansum(null_distribution["grid_score"] >= grid_info["grid_score"]) + 1
-        )
-        / (len(null_distribution["grid_score"]) + 1),
-    }
+def classify_grid_score(
+    grid_info: dict,
+    null_distribution: dict,
+    alpha: float = 0.05,
+) -> dict:
+    score = grid_info["grid_score"]
+    null_scores = np.asarray(null_distribution["grid_score"], dtype=float)
+    null_scores = null_scores[np.isfinite(null_scores)]
+
+    if not np.isfinite(score) or null_scores.size == 0:
+        return {"sig": False, "p_val": np.nan}
+
+    p_value = float(
+        (np.count_nonzero(null_scores >= score) + 1) / (null_scores.size + 1)
+    )
+    return {"sig": p_value <= alpha, "p_val": p_value}
 
 
 def compute_grid_score(
@@ -55,11 +62,20 @@ def compute_grid_score(
         else range
     )
     P = np.stack([session["P_x"], session["P_y"]], axis=1)
+
+    limits = np.asarray(range, dtype=float)
+    spans = limits[:, 1] - limits[:, 0]
+
     if num_bins is None:
-        bins = [int((dim_range[1] - dim_range[0]) // bin_size) for dim_range in range]
+        width = bin_size
+        bins = np.ceil(spans / width).astype(int)
     else:
-        bins = num_bins
-    max_bins = np.max(np.array(bins))
+        width = float(np.max(spans) / num_bins)
+        bins = np.full(2, num_bins, dtype=int)
+
+    padding = (bins * width - spans) / 2
+    range = np.column_stack([limits[:, 0] - padding, limits[:, 1] + padding]).tolist()
+    bins = bins.tolist()
 
     def compute_tuning_curve(epochs):
         return nap.compute_tuning_curves(
@@ -81,34 +97,66 @@ def compute_grid_score(
         mode="fill",
         keep=False,
     )
-    center = tc.shape
+    center = np.array(tc.shape) - 1
     autocorr = autocorr2d(tc.values)
     peaks = peak_local_max(
         np.nan_to_num(autocorr),
         min_distance=2,
         exclude_border=True,
     )
-    if len(peaks) < 7:
+    peaks = peaks[np.any(peaks != center, axis=1)]
+
+    if len(peaks) < 6:
         return {
             "grid_score": np.nan,
+            "field_count": np.nan,
             "field_size": np.nan,
+            "field_spacing": np.nan,
+            "grid_angle": np.nan,
             "_smooth_sigma": smooth_sigma,
             "_ellipse_transform": ellipse_transform,
         }
 
-    peaks_xy = peaks[:, [1, 0]].astype(np.float32)
-    center_xy = np.array([center[1], center[0]], dtype=np.float32)
+    peaks_xy = peaks[:, ::-1].astype(np.float32)
+    center_xy = center[::-1].astype(np.float32)
+
+    x_coords = np.asarray(tc.coords[tc.dims[0]])
+    y_coords = np.asarray(tc.coords[tc.dims[1]])
+    x_step = x_coords[1] - x_coords[0]
+    y_step = y_coords[1] - y_coords[0]
+
+    offsets = peaks_xy - center_xy
+    physical_distances = np.hypot(
+        offsets[:, 1] * x_step,
+        offsets[:, 0] * y_step,
+    )
+    selected = np.argsort(physical_distances)[:6]
+    peaks_xy = peaks_xy[selected]
+
+    offsets = peaks_xy - center_xy
+    dx = offsets[:, 1] * x_step
+    dy = offsets[:, 0] * y_step
+
+    field_spacing = float(np.mean(np.hypot(dx, dy)))
+    orientation = float(
+        circmean(
+            np.arctan2(dy, dx) % (np.pi / 3),
+            high=np.pi / 3,
+            low=0,
+        )
+    )
+
+    field_count, field_size = count_fields_from_rate(
+        tc.values,
+        bin_area=float(abs(x_step * y_step)),
+    )
+
+    if ellipse_transform:
+        autocorr, peaks_xy = ellipse_to_circle_transform(
+            np.nan_to_num(autocorr, nan=0.0), peaks_xy, center_xy
+        )
 
     distances = np.linalg.norm(peaks_xy - center_xy, axis=1)
-    sorted_idx = np.argsort(distances)[1:7]
-    peaks_xy = peaks_xy[sorted_idx]
-    distances = distances[sorted_idx]
-
-    if ellipse_transform and not is_shuffle:
-        autocorr, peaks_xy = ellipse_to_circle_transform(
-            np.nan_to_num(autocorr, 0.0), peaks_xy, center_xy
-        )
-        distances = np.array([np.linalg.norm(center - peak) for peak in peaks_xy])
 
     # Define the ring size
     mean_distance = np.mean(distances)
@@ -167,27 +215,19 @@ def compute_grid_score(
     # Compute the grid score as the difference between the minimum correlation
     # coefficient for rotations of 60 and 120 degrees and the maximum correlation
     # coefficient for rotations of 30, 90, and 150 degrees
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore", category=RuntimeWarning, message="All-Nan axis encountered"
-        )
-        scale = (range[0][1] - range[0][0]) / max_bins
-        return {
-            "grid_score": np.nanmin([angle_scores[60], angle_scores[120]])
-            - np.nanmax([angle_scores[30], angle_scores[90], angle_scores[150]]),
-            "field_size": (outer_radius - inner_radius) * scale,
-            "field_spacing": mean_distance * scale,
-            "orientation": circmean(
-                np.mod(
-                    np.arctan2(peaks_xy[:, 0] - center[0], peaks_xy[:, 1] - center[1]),
-                    np.pi / 3,
-                ),
-                high=np.pi / 3,
-                low=0,
-            ),
-            "_smooth_sigma": smooth_sigma,
-            "_ellipse_transform": ellipse_transform,
-        }
+    grid_score = float(
+        np.min([angle_scores[60], angle_scores[120]])
+        - np.max([angle_scores[30], angle_scores[90], angle_scores[150]])
+    )
+    return {
+        "grid_score": grid_score,
+        "field_count": field_count,
+        "field_size": field_size,
+        "field_spacing": field_spacing,
+        "grid_angle": float(np.rad2deg(orientation) % 60.0),
+        "_smooth_sigma": smooth_sigma,
+        "_ellipse_transform": ellipse_transform,
+    }
 
 
 @njit

@@ -282,18 +282,43 @@ def fit_glm(
             edges = np.linspace(lower, upper, n_bins + 1)
             centers = (edges[:-1] + edges[1:]) / 2
 
-            tc = nap.compute_tuning_curves(
-                cluster,
-                session[correlates[0]],
-                bins=[edges],
+            positions = X_train[:, 0]
+            occupancy, _ = np.histogram(positions, bins=edges)
+            spike_counts, _ = np.histogram(
+                positions,
+                bins=edges,
+                weights=y_train,
             )
-            tc = gaussian_filter_nan(tc, 2, keep=True)
-            positions = np.linspace(lower, upper, n_bins)
+            predicted_counts, _ = np.histogram(
+                positions,
+                bins=edges,
+                weights=best_model.predict(X_train),
+            )
 
-            fitted_rate = best_model.predict(positions[:, None]) / bin_size_sec
+            exposure = occupancy * bin_size_sec
+            observed_rate = np.divide(
+                spike_counts,
+                exposure,
+                out=np.full(n_bins, np.nan),
+                where=exposure > 0,
+            )
+            fitted_rate = np.divide(
+                predicted_counts,
+                exposure,
+                out=np.full(n_bins, np.nan),
+                where=exposure > 0,
+            )
+            background_rate = best_model.named_steps["glm"].background_ / bin_size_sec
+
             fig, ax = plt.subplots(figsize=(6, 3), constrained_layout=True)
-            ax.plot(centers, tc.values[0], label="Observed")
-            ax.plot(positions, fitted_rate, label="Fitted")
+            ax.plot(centers, observed_rate, label="Observed")
+            ax.plot(centers, fitted_rate, label="Fitted")
+            ax.axhline(
+                background_rate,
+                color="gray",
+                linestyle="--",
+                label="Background",
+            )
             ax.set(
                 xlabel=correlates[0],
                 ylabel="Firing rate (Hz)",
@@ -301,6 +326,7 @@ def fit_glm(
             )
             ax.legend()
             plt.show()
+
         else:
             edges = [
                 np.linspace(
