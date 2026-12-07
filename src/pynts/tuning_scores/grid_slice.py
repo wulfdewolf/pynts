@@ -59,9 +59,27 @@ def fit_slice_rate(
     width_ratio: float = 0.15,
     spacing_tolerance: float = 0.25,
 ) -> dict:
-    """Infer a lattice from a uniformly sampled, complete 1D rate map."""
+    """Infer a lattice slice, returning NaNs when fitting is not possible."""
     position = np.asarray(position, dtype=float)
     rate = np.asarray(rate, dtype=float)
+
+    failed_result = {
+        "field_spacing": np.nan,
+        "slice_to_grid_angle": np.nan,
+        "phase_u": np.nan,
+        "phase_v": np.nan,
+        "phase_origin": np.nan,
+        "width_ratio": width_ratio,
+        "train_correlation": np.nan,
+        "background_rate": np.nan,
+        "amplitude": np.nan,
+        "position": position,
+        "observed_rate": rate,
+        "train_rate": np.full(position.shape, np.nan),
+        "peak_frequencies": np.full(2, np.nan),
+        "frequencies": np.full(position.size // 2 + 1, np.nan),
+        "power": np.full(position.size // 2 + 1, np.nan),
+    }
 
     if (
         position.ndim != 1
@@ -70,29 +88,38 @@ def fit_slice_rate(
         or not np.all(np.isfinite(position))
         or not np.all(np.isfinite(rate))
     ):
-        raise ValueError("Provide matching finite 1D arrays with at least 8 bins.")
+        return failed_result
 
+    failed_result["phase_origin"] = float(position[0])
     steps = np.diff(position)
+
     if steps[0] <= 0 or not np.allclose(steps, steps[0]):
-        raise ValueError("Positions must be increasing and uniformly spaced.")
-    if width_ratio <= 0 or not 0 < spacing_tolerance < 1:
-        raise ValueError("Require width_ratio > 0 and 0 < spacing_tolerance < 1.")
+        return failed_result
+
+    if (
+        not np.isfinite(width_ratio)
+        or width_ratio <= 0
+        or not 0 < spacing_tolerance < 1
+    ):
+        return failed_result
 
     distance = position - position[0]
     centered_rate = rate - rate.mean()
     rate_norm = np.linalg.norm(centered_rate)
-    if rate_norm == 0:
-        raise ValueError("The rate map must have spatial modulation.")
 
-    target = centered_rate / rate_norm
     spectrum = np.fft.rfft(centered_rate)
     frequencies = np.fft.rfftfreq(rate.size, d=steps[0])
     power = np.abs(spectrum) ** 2
     power[0] = 0.0
+    failed_result.update(frequencies=frequencies, power=power)
 
+    if not np.isfinite(rate_norm) or rate_norm == 0:
+        return failed_result
+
+    target = centered_rate / rate_norm
     peaks, _ = find_peaks(power)
     if peaks.size < 2:
-        raise ValueError("The rate map must have at least two spectral peaks.")
+        return failed_result
 
     selected = np.sort(peaks[np.argsort(power[peaks])[-2:]])
     peak_frequencies = frequencies[selected]
@@ -100,7 +127,7 @@ def fit_slice_rate(
 
     starts = []
 
-    # Enumerate the three assignments of the two strongest frequencies.
+    # Enumerate the three assignments of the two strongest frequencies
     for pair in combinations(range(3), 2):
         reciprocal = _RECIPROCAL[list(pair)]
         direction = np.linalg.solve(reciprocal, peak_frequencies)
@@ -114,8 +141,8 @@ def fit_slice_rate(
         phase = np.linalg.solve(_LATTICE.T, origin) % 1.0
         starts.append(np.array([spacing, np.clip(angle, 0.0, 30.0), *phase]))
 
-    # Boundary slices have degenerate fundamental spectral projections.
-    # Use phase multistarts rather than infer both phases from those peaks.
+    # Boundary slices have degenerate fundamental spectral projections
+    # Use phase multistarts rather than infer both phases from those peaks
     for angle in (0.0, 30.0):
         for phase in product((0.0, 0.25, 0.5, 0.75), repeat=2):
             starts.append(np.array([1.0 / peak_frequencies[0], angle, *phase]))
@@ -158,7 +185,7 @@ def fit_slice_rate(
             bounds=bounds,
         )
 
-        # Retain the initialization if numerical refinement does not improve it.
+        # Retain the initialization if numerical refinement does not improve it
         for parameters in (initial, optimized.x):
             loss = objective(parameters)
             if loss < best_loss:
@@ -167,7 +194,7 @@ def fit_slice_rate(
 
     shape = profile(best_parameters)
 
-    # Correlation determines geometry; this sets the firing-rate scale.
+    # Correlation determines geometry; this sets the firing-rate scale
     design = np.column_stack([np.ones(rate.size), shape])
     background, amplitude = lsq_linear(
         design,
@@ -178,70 +205,137 @@ def fit_slice_rate(
     return {
         "field_spacing": float(best_parameters[0]),
         "slice_to_grid_angle": float(best_parameters[1]),
-        "phase": best_parameters[2:] % 1.0,
+        "phase1": float(best_parameters[2] % 1.0),
+        "phase2": float(best_parameters[3] % 1.0),
         "phase_origin": float(position[0]),
         "width_ratio": width_ratio,
-        "fit_correlation": -best_loss,
+        "train_correlation": -best_loss,
         "background_rate": float(background),
         "amplitude": float(amplitude),
         "position": position,
         "observed_rate": rate,
-        "fitted_rate": background + amplitude * shape,
+        "train_rate": background + amplitude * shape,
         "peak_frequencies": peak_frequencies,
         "frequencies": frequencies,
         "power": power,
     }
 
 
+def classify_grid_slice(
+    grid_info: dict,
+    null_distribution: dict,
+    alpha: float = 0.05,
+) -> dict:
+    """Compare test correlation against shuffled correlations."""
+    score = grid_info["test_correlation"]
+    null_scores = np.asarray(null_distribution["test_correlation"], dtype=float)
+    null_scores = null_scores[np.isfinite(null_scores)]
+
+    if not np.isfinite(score) or null_scores.size == 0:
+        return {"sig": False, "p_val": np.nan}
+
+    p_value = float(
+        (np.count_nonzero(null_scores >= score) + 1) / (null_scores.size + 1)
+    )
+    return {"sig": p_value <= alpha, "p_val": p_value}
+
+
 def compute_grid_slice(
     session: dict,
     session_type: str,
     cluster: nap.TsGroup,
-    bounds: tuple,
-    epoch: nap.IntervalSet | None = None,
+    bounds: tuple[float, float],
+    epoch: nap.IntervalSet,
     bin_size: float = 1.0,
     smooth_sigma: float = 4.0,
     width_ratio: float = 0.15,
     spacing_tolerance: float = 0.25,
+    is_shuffle: bool = False,
     plot: bool = False,
 ) -> dict:
-    """Fit a lattice slice to one cell's moving-epoch 1D rate map."""
+    """Fit on the first half of trials and score on the remaining trials."""
+    trials = session["trials"]
+    if len(trials) < 2:
+        raise ValueError("Provide at least two trial intervals.")
+
+    # Split whole trials before restricting to the analysis epoch
+    split = len(trials) // 2
+    training_epoch = trials[:split]
+    evaluation_epoch = trials[split:]
+
     support = cluster.time_support.intersect(session["P"].time_support)
-    epoch = support if epoch is None else epoch.intersect(support)
-    epoch = epoch.intersect(session["moving"])
+    if epoch is not None:
+        support = support.intersect(epoch)
+    support = support.intersect(session["moving"])
+    training_epoch = training_epoch.intersect(support)
+    evaluation_epoch = evaluation_epoch.intersect(support)
 
-    tc = nap.compute_tuning_curves(
-        cluster,
-        session["P"],
-        bins=int((bounds[1] - bounds[0]) / bin_size),
-        range=bounds,
-        epochs=epoch,
-    )
+    bins = int((bounds[1] - bounds[0]) / bin_size)
 
-    if smooth_sigma > 0:
-        rate = gaussian_filter_nan(tc, sigma=smooth_sigma / bin_size)
+    def compute_rate(epochs: nap.IntervalSet) -> tuple[np.ndarray, np.ndarray]:
+        tc = nap.compute_tuning_curves(
+            cluster,
+            session["P"],
+            bins=bins,
+            range=bounds,
+            epochs=epochs,
+        )
+        position = np.asarray(tc.coords["0"], dtype=float)
+        rate = (
+            gaussian_filter_nan(tc, sigma=smooth_sigma / bin_size)
+            if smooth_sigma > 0
+            else tc
+        )
+        return position, np.asarray(rate.values[0], dtype=float)
 
-    bin_centers = tc.coords["0"]
-    rate = rate.values[0]
+    position, training_rate = compute_rate(training_epoch)
+    _, evaluation_rate = compute_rate(evaluation_epoch)
 
     start_time = time.perf_counter()
     result = fit_slice_rate(
-        bin_centers,
-        rate,
+        position,
+        training_rate,
         width_ratio=width_ratio,
         spacing_tolerance=spacing_tolerance,
     )
+    run_time = time.perf_counter() - start_time
+
+    # Evaluate the fixed training prediction on available evaluation bins.
+    prediction = result["train_rate"]
+    valid = np.isfinite(evaluation_rate) & np.isfinite(prediction)
+    score = np.nan
+
+    if valid.sum() >= 2:
+        observed = evaluation_rate[valid]
+        predicted = prediction[valid]
+        observed = observed - observed.mean()
+        predicted = predicted - predicted.mean()
+        denominator = np.linalg.norm(observed) * np.linalg.norm(predicted)
+
+        if denominator > 0:
+            score = float(np.clip(observed @ predicted / denominator, -1.0, 1.0))
+
+    if is_shuffle:
+        return {"test_correlation": score}
+
     result.update(
-        run_time=time.perf_counter() - start_time,
+        test_correlation=score,
+        test_rate=evaluation_rate,
+        run_time=run_time,
     )
 
     if plot:
         import matplotlib.pyplot as plt
 
         _, ax = plt.subplots(figsize=(6, 3), constrained_layout=True)
-        ax.plot(bin_centers, rate, label="observed")
-        ax.plot(bin_centers, result["fitted_rate"], label="lattice slice")
-        ax.set(xlabel="position (cm)", ylabel="firing rate (Hz)", xlim=bounds)
+        ax.plot(position, evaluation_rate, label="evaluation")
+        ax.plot(position, prediction, label="training fit")
+        ax.set(
+            xlabel="position (cm)",
+            ylabel="firing rate (Hz)",
+            xlim=bounds,
+            title=f"Held-out correlation: {score:.3f}",
+        )
         ax.legend()
         plt.show()
 
