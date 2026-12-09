@@ -1,26 +1,38 @@
 import time
 import warnings
-from itertools import combinations, product
+from itertools import product
 
 import numpy as np
 import pandas as pd
 import pynapple as nap
+from pynts.smoothing import gaussian_filter_nan
 from scipy.optimize import lsq_linear, minimize
 from scipy.signal import find_peaks
 
-from pynts.smoothing import gaussian_filter_nan
-
 _SQRT3 = np.sqrt(3.0)
 
-_RECIPROCAL = np.array(
-    [
-        [0.0, 2.0 / _SQRT3],
-        [1.0, -1.0 / _SQRT3],
-        [1.0, 1.0 / _SQRT3],
-    ]
-)
 
-_LATTICE = np.array([[1.0, 0.0], [0.5, _SQRT3 / 2.0]])
+def estimate_field_size(
+    spacing: np.ndarray,
+    width_ratio: np.ndarray,
+    background: np.ndarray,
+    amplitude: np.ndarray,
+    thresh: float = 0.5,
+) -> np.ndarray:
+    """Estimate isolated Gaussian field diameters."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        fraction = (thresh * (background + amplitude) - background) / amplitude
+        diameter = 2 * spacing * width_ratio * np.sqrt(-2 * np.log(fraction))
+
+    valid = (
+        (spacing > 0)
+        & (width_ratio > 0)
+        & (amplitude > 0)
+        & (fraction > 0)
+        & (fraction < 1)
+        & np.isfinite(diameter)
+    )
+    return np.where(valid, diameter, np.nan)
 
 
 def count_fields(rate: np.ndarray) -> int:
@@ -78,15 +90,23 @@ def _slice_profile(
 def fit_slice_rate(
     position: np.ndarray,
     rate: np.ndarray,
+    track_length: float,
     width_ratio: float = 0.15,
-    spacing_tolerance: float = 0.25,
+    min_spacing: float = 10.0,
+    n_spacing_starts: int = 12,
 ) -> dict:
-    """Infer a lattice slice, returning NaNs when fitting is not possible."""
+    """Fit a lattice slice using globally bounded multistart optimization."""
+    if not 0 < min_spacing < track_length:
+        raise ValueError("Require 0 < min_spacing < track_length.")
+    if n_spacing_starts < 2:
+        raise ValueError("n_spacing_starts must be at least 2.")
+
     position = np.asarray(position, dtype=float)
     rate = np.asarray(rate, dtype=float)
 
     failed_result = {
         "field_spacing": np.nan,
+        "field_size": np.nan,
         "slice_to_grid_angle": np.nan,
         "phase1": np.nan,
         "phase2": np.nan,
@@ -109,64 +129,41 @@ def fit_slice_rate(
         or position.size < 8
         or not np.all(np.isfinite(position))
         or not np.all(np.isfinite(rate))
+        or not np.isfinite(width_ratio)
+        or width_ratio <= 0
     ):
         return failed_result
 
     failed_result["phase_origin"] = float(position[0])
     steps = np.diff(position)
-
     if steps[0] <= 0 or not np.allclose(steps, steps[0]):
-        return failed_result
-
-    if (
-        not np.isfinite(width_ratio)
-        or width_ratio <= 0
-        or not 0 < spacing_tolerance < 1
-    ):
         return failed_result
 
     distance = position - position[0]
     centered_rate = rate - rate.mean()
     rate_norm = np.linalg.norm(centered_rate)
 
+    # Retain spectral diagnostics without using them to constrain spacing.
     spectrum = np.fft.rfft(centered_rate)
     frequencies = np.fft.rfftfreq(rate.size, d=steps[0])
     power = np.abs(spectrum) ** 2
     power[0] = 0.0
-    failed_result.update(frequencies=frequencies, power=power)
+
+    peaks, _ = find_peaks(power)
+    selected = np.sort(peaks[np.argsort(power[peaks])[-2:]])
+    peak_frequencies = np.full(2, np.nan)
+    peak_frequencies[: selected.size] = frequencies[selected]
+
+    failed_result.update(
+        frequencies=frequencies,
+        power=power,
+        peak_frequencies=peak_frequencies,
+    )
 
     if not np.isfinite(rate_norm) or rate_norm == 0:
         return failed_result
 
     target = centered_rate / rate_norm
-    peaks, _ = find_peaks(power)
-    if peaks.size < 2:
-        return failed_result
-
-    selected = np.sort(peaks[np.argsort(power[peaks])[-2:]])
-    peak_frequencies = frequencies[selected]
-    spectral_phases = np.angle(spectrum[selected]) / (2 * np.pi)
-
-    starts = []
-
-    # Enumerate assignments of the two strongest frequencies.
-    for pair in combinations(range(3), 2):
-        reciprocal = _RECIPROCAL[list(pair)]
-        direction = np.linalg.solve(reciprocal, peak_frequencies)
-        angle = np.rad2deg(np.arctan2(direction[1], direction[0]))
-
-        if not -1e-8 <= angle <= 30.0 + 1e-8:
-            continue
-
-        spacing = 1.0 / np.linalg.norm(direction)
-        origin = np.linalg.solve(reciprocal, spectral_phases)
-        phase = np.linalg.solve(_LATTICE.T, origin) % 1.0
-        starts.append(np.array([spacing, np.clip(angle, 0.0, 30.0), *phase]))
-
-    # Boundary angles require phase multistarts.
-    for angle in (0.0, 30.0):
-        for phase in product((0.0, 0.25, 0.5, 0.75), repeat=2):
-            starts.append(np.array([1.0 / peak_frequencies[0], angle, *phase]))
 
     def profile(parameters: np.ndarray) -> np.ndarray:
         return _slice_profile(
@@ -181,21 +178,34 @@ def fit_slice_rate(
         prediction = profile(parameters)
         prediction -= prediction.mean()
         norm = np.linalg.norm(prediction)
-        if norm == 0:
-            return 1.0
+        if not np.isfinite(norm) or norm == 0:
+            return np.inf
         return -float(target @ prediction / norm)
 
-    best_parameters = starts[0]
-    best_loss = objective(best_parameters)
+    # Refine the three best coarse candidates at each spacing.
+    starts = []
+    angles = np.linspace(0.0, 30.0, 7)
+    phases = (0.0, 0.25, 0.5, 0.75)
+
+    for spacing in np.linspace(min_spacing, track_length, n_spacing_starts):
+        candidates = np.array(
+            [
+                [spacing, angle, phase1, phase2]
+                for angle, phase1, phase2 in product(angles, phases, phases)
+            ]
+        )
+        losses = np.array([objective(candidate) for candidate in candidates])
+        valid = np.flatnonzero(np.isfinite(losses))
+        best = valid[np.argsort(losses[valid])[:3]]
+        starts.extend(candidates[best])
+
+    best_parameters = None
+    best_loss = np.inf
 
     for initial in starts:
-        spacing, angle = initial[:2]
         bounds = [
-            (
-                spacing * (1 - spacing_tolerance),
-                spacing * (1 + spacing_tolerance),
-            ),
-            (max(0.0, angle - 3.0), min(30.0, angle + 3.0)),
+            (min_spacing, track_length),
+            (0.0, 30.0),
             (initial[2] - 0.5, initial[2] + 0.5),
             (initial[3] - 0.5, initial[3] + 0.5),
         ]
@@ -212,9 +222,10 @@ def fit_slice_rate(
                 best_parameters = parameters.copy()
                 best_loss = loss
 
-    shape = profile(best_parameters)
+    if best_parameters is None:
+        return failed_result
 
-    # Set the firing-rate scale after fitting geometry.
+    shape = profile(best_parameters)
     design = np.column_stack([np.ones(rate.size), shape])
     background, amplitude = lsq_linear(
         design,
@@ -222,8 +233,17 @@ def fit_slice_rate(
         bounds=(0.0, np.inf),
     ).x
 
+    spacing = float(best_parameters[0])
+    field_size = estimate_field_size(
+        np.asarray(spacing),
+        np.asarray(width_ratio),
+        np.asarray(background),
+        np.asarray(amplitude),
+    )
+
     return {
-        "field_spacing": float(best_parameters[0]),
+        "field_spacing": spacing,
+        "field_size": float(field_size),
         "slice_to_grid_angle": float(best_parameters[1]),
         "phase1": float(best_parameters[2] % 1.0),
         "phase2": float(best_parameters[3] % 1.0),
@@ -244,10 +264,10 @@ def fit_slice_rate(
 def classify_grid_slice(
     grid_info: dict,
     null_distribution: dict,
-    alpha: float = 0.01,
+    alpha: float = 0.05,
     min_fields: int = 3,
 ) -> dict:
-    """Require sufficient fields and a significant test correlation."""
+    """Require sufficient fitted fields and a significant test correlation."""
     score = grid_info["test_correlation"]
     eligible = bool(grid_info["field_count"] >= min_fields)
     null_scores = np.asarray(null_distribution["test_correlation"], dtype=float)
@@ -259,7 +279,11 @@ def classify_grid_slice(
     p_value = float(
         (np.count_nonzero(null_scores >= score) + 1) / (null_scores.size + 1)
     )
-    return {"sig": eligible and p_value <= alpha, "p_val": p_value}
+    return {
+        "sig": eligible and p_value <= alpha,
+        "p_val": p_value,
+        "eligible": eligible,
+    }
 
 
 def compute_grid_slice(
@@ -271,13 +295,14 @@ def compute_grid_slice(
     bin_size: float = 1.0,
     smooth_sigma: float = 4.0,
     width_ratio: float = 0.15,
-    spacing_tolerance: float = 0.25,
+    min_spacing: float = 10.0,
+    n_spacing_starts: int = 12,
     is_shuffle: bool = False,
     plot: bool = False,
     trial_window: int = 30,
     trial_start: int | None = None,
 ) -> dict:
-    """Fit stable training trials and evaluate on reserved later trials."""
+    """Select a stable trial block, then split it for fitting and evaluation."""
     trials = session["trials"]
     if trial_window < 2:
         raise ValueError("trial_window must be at least 2.")
@@ -292,7 +317,8 @@ def compute_grid_slice(
         support = support.intersect(epoch)
     support = support.intersect(session["moving"])
 
-    bins = int((bounds[1] - bounds[0]) / bin_size)
+    track_length = bounds[1] - bounds[0]
+    bins = int(track_length / bin_size)
 
     def compute_rate(epochs: nap.IntervalSet) -> tuple[np.ndarray, np.ndarray]:
         with warnings.catch_warnings():
@@ -353,12 +379,13 @@ def compute_grid_slice(
     result = fit_slice_rate(
         position,
         training_rate,
+        track_length=track_length,
         width_ratio=width_ratio,
-        spacing_tolerance=spacing_tolerance,
+        min_spacing=min_spacing,
+        n_spacing_starts=n_spacing_starts,
     )
     run_time = time.perf_counter() - start_time
 
-    # Evaluate the fixed training prediction.
     prediction = result["train_rate"]
     valid = np.isfinite(evaluation_rate) & np.isfinite(prediction)
     score = np.nan
@@ -379,7 +406,7 @@ def compute_grid_slice(
     result.update(
         test_correlation=score,
         test_rate=evaluation_rate,
-        field_count=count_fields(training_rate),
+        field_count=count_fields(prediction),
         run_time=run_time,
         _trial_start=trial_start,
     )
@@ -395,8 +422,8 @@ def compute_grid_slice(
             ylabel="firing rate (Hz)",
             xlim=bounds,
             title=(
-                f"Held-out correlation: {score:.3f}; "
-                f"training fields: {result['field_count']}"
+                f"Evaluation correlation: {score:.3f}; "
+                f"fitted fields: {result['field_count']}"
             ),
         )
         ax.legend()

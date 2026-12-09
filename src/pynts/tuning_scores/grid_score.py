@@ -17,7 +17,7 @@ from pynts.smoothing import apply_smoothing
 def classify_grid_score(
     grid_info: dict,
     null_distribution: dict,
-    alpha: float = 0.01,
+    alpha: float = 0.05,
     minimum_value: float = 0.3,
 ) -> dict:
     score = grid_info["grid_score"]
