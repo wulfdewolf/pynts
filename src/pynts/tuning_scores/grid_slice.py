@@ -1,7 +1,9 @@
 import time
+import warnings
 from itertools import combinations, product
 
 import numpy as np
+import pandas as pd
 import pynapple as nap
 from scipy.optimize import lsq_linear, minimize
 from scipy.signal import find_peaks
@@ -273,6 +275,7 @@ def compute_grid_slice(
     is_shuffle: bool = False,
     plot: bool = False,
     trial_window: int = 30,
+    trial_start: int | None = None,
 ) -> dict:
     """Fit stable training trials and evaluate on reserved later trials."""
     trials = session["trials"]
@@ -292,49 +295,53 @@ def compute_grid_slice(
     bins = int((bounds[1] - bounds[0]) / bin_size)
 
     def compute_rate(epochs: nap.IntervalSet) -> tuple[np.ndarray, np.ndarray]:
-        tc = nap.compute_tuning_curves(
-            cluster,
-            session["P"],
-            bins=bins,
-            range=bounds,
-            epochs=epochs,
-        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="Mean of empty slice",
+                category=RuntimeWarning,
+            )
+            tc = nap.compute_tuning_curves(
+                cluster,
+                session["P"],
+                bins=bins,
+                range=bounds,
+                epochs=epochs,
+            )
+            rate = gaussian_filter_nan(tc, sigma=smooth_sigma)
+
         position = np.asarray(tc.coords["0"], dtype=float)
-        rate = (
-            gaussian_filter_nan(tc, sigma=smooth_sigma / bin_size)
-            if smooth_sigma > 0
-            else tc
-        )
         return position, np.asarray(rate.values[0], dtype=float)
 
-    # Reserve evaluation trials before training-block selection.
-    evaluation_trials = trials[-evaluation_count:]
-    candidate_trials = trials[:-evaluation_count]
+    if trial_start is None:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            trial_rates = np.stack(
+                [
+                    compute_rate(trials[j : j + 1].intersect(support))[1]
+                    for j in range(len(trials))
+                ]
+            )
 
-    trial_rates = np.stack(
-        [
-            compute_rate(candidate_trials[j : j + 1].intersect(support))[1]
-            for j in range(len(candidate_trials))
-        ]
-    )
-    with np.errstate(divide="ignore", invalid="ignore"):
-        correlations = np.corrcoef(trial_rates)
+        correlations = pd.DataFrame(trial_rates.T).corr(min_periods=10).to_numpy()
+        pairs = np.triu_indices(required_trials, k=1)
+        stability = np.full(len(trials) - required_trials + 1, -np.inf)
 
-    pairs = np.triu_indices(trial_window, k=1)
-    stability = np.full(len(candidate_trials) - trial_window + 1, -np.inf)
+        for start in range(stability.size):
+            stop = start + required_trials
+            values = correlations[start:stop, start:stop][pairs]
+            finite = np.isfinite(values)
+            if finite.any():
+                stability[start] = values[finite].mean()
 
-    for start in range(stability.size):
-        stop = start + trial_window
-        values = correlations[start:stop, start:stop][pairs]
-        finite = np.isfinite(values)
-        if finite.any():
-            stability[start] = values[finite].mean()
+        if not np.isfinite(stability).any():
+            raise ValueError("No trial block has a defined stability score.")
 
-    if not np.isfinite(stability).any():
-        raise ValueError("No training block has a defined stability score.")
+        trial_start = int(stability.argmax())
 
-    best_start = int(stability.argmax())
-    training_trials = candidate_trials[best_start : best_start + trial_window]
+    split = trial_start + trial_window
+    stop = trial_start + required_trials
+    training_trials = trials[trial_start:split]
+    evaluation_trials = trials[split:stop]
 
     training_epoch = training_trials.intersect(support)
     evaluation_epoch = evaluation_trials.intersect(support)
@@ -374,6 +381,7 @@ def compute_grid_slice(
         test_rate=evaluation_rate,
         field_count=count_fields(training_rate),
         run_time=run_time,
+        _trial_start=trial_start,
     )
 
     if plot:

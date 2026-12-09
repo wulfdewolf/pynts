@@ -44,6 +44,8 @@ def with_null_distribution(
             }
         if "_smooth_sigma" in score:
             kwargs["smooth_sigma"] = score["_smooth_sigma"]
+        if "_trial_start" in score:
+            kwargs["trial_start"] = score["_trial_start"]
         null_distribution = _compute_null_distribution(
             cluster,
             session,
