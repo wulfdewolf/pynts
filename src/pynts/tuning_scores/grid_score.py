@@ -17,19 +17,18 @@ from pynts.smoothing import apply_smoothing
 def classify_grid_score(
     grid_info: dict,
     null_distribution: dict,
-    alpha: float = 0.05,
+    alpha: float = 0.01,
+    minimum_value: float = 0.3,
 ) -> dict:
     score = grid_info["grid_score"]
     null_scores = np.asarray(null_distribution["grid_score"], dtype=float)
     null_scores = null_scores[np.isfinite(null_scores)]
-
     if not np.isfinite(score) or null_scores.size == 0:
         return {"sig": False, "p_val": np.nan}
-
     p_value = float(
         (np.count_nonzero(null_scores >= score) + 1) / (null_scores.size + 1)
     )
-    return {"sig": p_value <= alpha, "p_val": p_value}
+    return {"sig": bool(score >= minimum_value and p_value <= alpha), "p_val": p_value}
 
 
 def compute_grid_score(

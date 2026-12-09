@@ -3,7 +3,6 @@ from itertools import combinations, product
 
 import numpy as np
 import pynapple as nap
-from scipy.ndimage import gaussian_filter1d
 from scipy.optimize import lsq_linear, minimize
 from scipy.signal import find_peaks
 
@@ -11,7 +10,6 @@ from pynts.smoothing import gaussian_filter_nan
 
 _SQRT3 = np.sqrt(3.0)
 
-# Reciprocal lattice vectors for unit nearest-neighbor spacing.
 _RECIPROCAL = np.array(
     [
         [0.0, 2.0 / _SQRT3],
@@ -20,8 +18,30 @@ _RECIPROCAL = np.array(
     ]
 )
 
-# Rows are the two direct lattice vectors.
 _LATTICE = np.array([[1.0, 0.0], [0.5, _SQRT3 / 2.0]])
+
+
+def count_fields(rate: np.ndarray) -> int:
+    """Count suprathreshold fields, merging closely spaced peaks."""
+    rate = np.asarray(rate, dtype=float)
+    if rate.size < 3 or not np.all(np.isfinite(rate)):
+        return 0
+
+    peaks, _ = find_peaks(rate)
+    peaks = peaks[rate[peaks] > 0.25 * rate.max()]
+    if peaks.size < 2:
+        return int(peaks.size)
+
+    centered = rate - rate.mean()
+    autocorrelation = np.correlate(centered, centered, mode="full")
+    autocorrelation = autocorrelation[rate.size - 1 :]
+    troughs, _ = find_peaks(-autocorrelation)
+
+    if troughs.size == 0:
+        return int(peaks.size)
+
+    half_width = troughs[0] / 2
+    return int(1 + np.count_nonzero(np.diff(peaks) > half_width))
 
 
 def _slice_profile(
@@ -66,8 +86,8 @@ def fit_slice_rate(
     failed_result = {
         "field_spacing": np.nan,
         "slice_to_grid_angle": np.nan,
-        "phase_u": np.nan,
-        "phase_v": np.nan,
+        "phase1": np.nan,
+        "phase2": np.nan,
         "phase_origin": np.nan,
         "width_ratio": width_ratio,
         "train_correlation": np.nan,
@@ -127,7 +147,7 @@ def fit_slice_rate(
 
     starts = []
 
-    # Enumerate the three assignments of the two strongest frequencies
+    # Enumerate assignments of the two strongest frequencies.
     for pair in combinations(range(3), 2):
         reciprocal = _RECIPROCAL[list(pair)]
         direction = np.linalg.solve(reciprocal, peak_frequencies)
@@ -141,8 +161,7 @@ def fit_slice_rate(
         phase = np.linalg.solve(_LATTICE.T, origin) % 1.0
         starts.append(np.array([spacing, np.clip(angle, 0.0, 30.0), *phase]))
 
-    # Boundary slices have degenerate fundamental spectral projections
-    # Use phase multistarts rather than infer both phases from those peaks
+    # Boundary angles require phase multistarts.
     for angle in (0.0, 30.0):
         for phase in product((0.0, 0.25, 0.5, 0.75), repeat=2):
             starts.append(np.array([1.0 / peak_frequencies[0], angle, *phase]))
@@ -185,7 +204,6 @@ def fit_slice_rate(
             bounds=bounds,
         )
 
-        # Retain the initialization if numerical refinement does not improve it
         for parameters in (initial, optimized.x):
             loss = objective(parameters)
             if loss < best_loss:
@@ -194,7 +212,7 @@ def fit_slice_rate(
 
     shape = profile(best_parameters)
 
-    # Correlation determines geometry; this sets the firing-rate scale
+    # Set the firing-rate scale after fitting geometry.
     design = np.column_stack([np.ones(rate.size), shape])
     background, amplitude = lsq_linear(
         design,
@@ -224,20 +242,22 @@ def fit_slice_rate(
 def classify_grid_slice(
     grid_info: dict,
     null_distribution: dict,
-    alpha: float = 0.05,
+    alpha: float = 0.01,
+    min_fields: int = 3,
 ) -> dict:
-    """Compare test correlation against shuffled correlations."""
+    """Require sufficient fields and a significant test correlation."""
     score = grid_info["test_correlation"]
+    eligible = bool(grid_info["field_count"] >= min_fields)
     null_scores = np.asarray(null_distribution["test_correlation"], dtype=float)
     null_scores = null_scores[np.isfinite(null_scores)]
 
     if not np.isfinite(score) or null_scores.size == 0:
-        return {"sig": False, "p_val": np.nan}
+        return {"sig": False, "p_val": np.nan, "eligible": eligible}
 
     p_value = float(
         (np.count_nonzero(null_scores >= score) + 1) / (null_scores.size + 1)
     )
-    return {"sig": p_value <= alpha, "p_val": p_value}
+    return {"sig": eligible and p_value <= alpha, "p_val": p_value}
 
 
 def compute_grid_slice(
@@ -245,30 +265,29 @@ def compute_grid_slice(
     session_type: str,
     cluster: nap.TsGroup,
     bounds: tuple[float, float],
-    epoch: nap.IntervalSet,
+    epoch: nap.IntervalSet | None,
     bin_size: float = 1.0,
     smooth_sigma: float = 4.0,
     width_ratio: float = 0.15,
     spacing_tolerance: float = 0.25,
     is_shuffle: bool = False,
     plot: bool = False,
+    trial_window: int = 30,
 ) -> dict:
-    """Fit on the first half of trials and score on the remaining trials."""
+    """Fit stable training trials and evaluate on reserved later trials."""
     trials = session["trials"]
-    if len(trials) < 2:
-        raise ValueError("Provide at least two trial intervals.")
+    if trial_window < 2:
+        raise ValueError("trial_window must be at least 2.")
 
-    # Split whole trials before restricting to the analysis epoch
-    split = len(trials) // 2
-    training_epoch = trials[:split]
-    evaluation_epoch = trials[split:]
+    evaluation_count = int(np.ceil(0.5 * trial_window))
+    required_trials = trial_window + evaluation_count
+    if len(trials) < required_trials:
+        raise ValueError(f"Provide at least {required_trials} trials.")
 
     support = cluster.time_support.intersect(session["P"].time_support)
     if epoch is not None:
         support = support.intersect(epoch)
     support = support.intersect(session["moving"])
-    training_epoch = training_epoch.intersect(support)
-    evaluation_epoch = evaluation_epoch.intersect(support)
 
     bins = int((bounds[1] - bounds[0]) / bin_size)
 
@@ -288,6 +307,38 @@ def compute_grid_slice(
         )
         return position, np.asarray(rate.values[0], dtype=float)
 
+    # Reserve evaluation trials before training-block selection.
+    evaluation_trials = trials[-evaluation_count:]
+    candidate_trials = trials[:-evaluation_count]
+
+    trial_rates = np.stack(
+        [
+            compute_rate(candidate_trials[j : j + 1].intersect(support))[1]
+            for j in range(len(candidate_trials))
+        ]
+    )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        correlations = np.corrcoef(trial_rates)
+
+    pairs = np.triu_indices(trial_window, k=1)
+    stability = np.full(len(candidate_trials) - trial_window + 1, -np.inf)
+
+    for start in range(stability.size):
+        stop = start + trial_window
+        values = correlations[start:stop, start:stop][pairs]
+        finite = np.isfinite(values)
+        if finite.any():
+            stability[start] = values[finite].mean()
+
+    if not np.isfinite(stability).any():
+        raise ValueError("No training block has a defined stability score.")
+
+    best_start = int(stability.argmax())
+    training_trials = candidate_trials[best_start : best_start + trial_window]
+
+    training_epoch = training_trials.intersect(support)
+    evaluation_epoch = evaluation_trials.intersect(support)
+
     position, training_rate = compute_rate(training_epoch)
     _, evaluation_rate = compute_rate(evaluation_epoch)
 
@@ -300,7 +351,7 @@ def compute_grid_slice(
     )
     run_time = time.perf_counter() - start_time
 
-    # Evaluate the fixed training prediction on available evaluation bins.
+    # Evaluate the fixed training prediction.
     prediction = result["train_rate"]
     valid = np.isfinite(evaluation_rate) & np.isfinite(prediction)
     score = np.nan
@@ -321,6 +372,7 @@ def compute_grid_slice(
     result.update(
         test_correlation=score,
         test_rate=evaluation_rate,
+        field_count=count_fields(training_rate),
         run_time=run_time,
     )
 
@@ -334,7 +386,10 @@ def compute_grid_slice(
             xlabel="position (cm)",
             ylabel="firing rate (Hz)",
             xlim=bounds,
-            title=f"Held-out correlation: {score:.3f}",
+            title=(
+                f"Held-out correlation: {score:.3f}; "
+                f"training fields: {result['field_count']}"
+            ),
         )
         ax.legend()
         plt.show()
