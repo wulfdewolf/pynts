@@ -43,6 +43,7 @@ def compute_grid_score(
     is_shuffle: bool = False,
     ellipse_transform: bool = False,
     exclude_stationary=True,
+    plot: bool = False,
 ):
     """
     Computes the grid score for a given cluster.
@@ -218,6 +219,94 @@ def compute_grid_score(
         np.min([angle_scores[60], angle_scores[120]])
         - np.max([angle_scores[30], angle_scores[90], angle_scores[150]])
     )
+
+    if plot and not is_shuffle:
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Circle
+
+        fig, axes = plt.subplots(
+            1,
+            3,
+            figsize=(12, 3.5),
+            constrained_layout=True,
+        )
+
+        image = axes[0].imshow(
+            tc.values.T,
+            origin="lower",
+            extent=(
+                range[0][0],
+                range[0][1],
+                range[1][0],
+                range[1][1],
+            ),
+            cmap="viridis",
+            interpolation="nearest",
+        )
+        axes[0].set(
+            title="Rate map",
+            xlabel="x",
+            ylabel="y",
+        )
+        fig.colorbar(image, ax=axes[0], label="Firing rate")
+
+        image = axes[1].imshow(
+            autocorr.T,
+            origin="lower",
+            cmap="coolwarm",
+            vmin=-1,
+            vmax=1,
+            interpolation="nearest",
+        )
+        axes[1].scatter(
+            peaks_xy[:, 1],
+            peaks_xy[:, 0],
+            s=40,
+            facecolors="none",
+            edgecolors="black",
+            label="Selected peaks",
+        )
+        for radius in (inner_radius, outer_radius):
+            axes[1].add_patch(
+                Circle(
+                    (center[0], center[1]),
+                    radius,
+                    fill=False,
+                    color="black",
+                    linestyle="--",
+                )
+            )
+        axes[1].set(
+            title="Scoring autocorrelation",
+            xlabel="x lag (bins)",
+            ylabel="y lag (bins)",
+        )
+        axes[1].legend(frameon=False, fontsize="small")
+        fig.colorbar(image, ax=axes[1], label="Correlation")
+
+        axes[2].plot(
+            angles,
+            [angle_scores[angle] for angle in angles],
+            "o-",
+            color="black",
+        )
+        axes[2].axhline(0, color="gray", linewidth=0.8)
+        axes[2].set(
+            title=f"Grid score: {grid_score:.3f}",
+            xlabel="Rotation (°)",
+            ylabel="Correlation",
+            xticks=angles,
+            ylim=(-1, 1),
+        )
+
+        fig.suptitle(
+            f"Spacing: {field_spacing:.1f} | "
+            f"Orientation: {np.rad2deg(orientation) % 60:.1f}° | "
+            f"Field size: {field_size:.1f}"
+        )
+        plt.show()
+        plt.close(fig)
+
     return {
         "grid_score": grid_score,
         "field_count": field_count,

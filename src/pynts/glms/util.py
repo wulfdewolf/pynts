@@ -7,6 +7,7 @@ from nemos.basis import BSplineEval, CyclicBSplineEval
 from numpy.typing import ArrayLike
 from scipy.ndimage import label, maximum_filter
 from scipy.stats import wilcoxon
+from skimage.segmentation import watershed
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.pipeline import Pipeline
 
@@ -218,27 +219,20 @@ def count_fields_from_rate(
     bin_area: float,
     thresh: float = 0.5,
 ) -> tuple[int, float]:
-    """Return field count and mean equivalent circular diameter."""
+    """Return field count and mean watershed-field diameter."""
     rate = np.asarray(rate, dtype=float)
     valid = np.isfinite(rate)
-
     if not valid.any() or rate[valid].max() <= 0:
         return 0, np.nan
-
     rate = np.where(valid, rate, -np.inf)
     peak_rate = rate.max()
-
-    peaks = rate == maximum_filter(rate, size=3)
-    peaks &= rate > 0.9 * peak_rate
-
-    field_labels, _ = label(valid & (rate >= thresh * peak_rate))
-    peak_labels = np.unique(field_labels[peaks])
+    mask = valid & (rate >= thresh * peak_rate)
+    peaks = mask & (rate == maximum_filter(rate, size=3))
+    markers, _ = label(peaks)
+    field_labels = watershed(-rate, markers=markers, mask=mask)
+    peak_labels = np.unique(field_labels[peaks & (rate > 0.9 * peak_rate)])
     peak_labels = peak_labels[peak_labels != 0]
-
-    areas = np.array(
-        [(field_labels == field_id).sum() * bin_area for field_id in peak_labels],
-        dtype=float,
-    )
+    areas = np.bincount(field_labels.ravel())[peak_labels] * bin_area
     diameters = 2 * np.sqrt(areas / np.pi)
     mean_diameter = float(diameters.mean()) if diameters.size else np.nan
 
