@@ -218,25 +218,79 @@ def count_fields_from_rate(
     rate: ArrayLike,
     bin_area: float,
     thresh: float = 0.5,
+    plot: bool = False,
 ) -> tuple[int, float]:
-    """Return field count and mean watershed-field diameter."""
+    """Count watershed fields and return their mean local-threshold diameter."""
     rate = np.asarray(rate, dtype=float)
-    valid = np.isfinite(rate)
-    if not valid.any() or rate[valid].max() <= 0:
+    valid = np.isfinite(rate) & (rate > 0)
+    if not valid.any():
         return 0, np.nan
-    rate = np.where(valid, rate, -np.inf)
-    peak_rate = rate.max()
-    mask = valid & (rate >= thresh * peak_rate)
-    peaks = mask & (rate == maximum_filter(rate, size=3))
+    rate = np.where(valid, rate, 0.0)
+    peaks = valid & (rate == maximum_filter(rate, size=3))
     markers, _ = label(peaks)
-    field_labels = watershed(-rate, markers=markers, mask=mask)
-    peak_labels = np.unique(field_labels[peaks & (rate > 0.9 * peak_rate)])
-    peak_labels = peak_labels[peak_labels != 0]
-    areas = np.bincount(field_labels.ravel())[peak_labels] * bin_area
-    diameters = 2 * np.sqrt(areas / np.pi)
-    mean_diameter = float(diameters.mean()) if diameters.size else np.nan
+    field_labels = watershed(-rate, markers=markers, mask=valid)
+    areas = []
+    measured_labels = np.zeros_like(field_labels)
+    for field_id in np.unique(field_labels[peaks]):
+        region = field_labels == field_id
+        local_peak = rate[region].max()
+        field = region & (rate >= thresh * local_peak)
+        measured_labels[field] = field_id
+        areas.append(np.count_nonzero(field) * bin_area)
+    diameters = 2 * np.sqrt(np.asarray(areas) / np.pi)
+    field_count = len(areas)
+    mean_diameter = float(diameters.mean())
+    if plot:
+        import matplotlib.pyplot as plt
 
-    return len(peak_labels), mean_diameter
+        fig, axes = plt.subplots(
+            1,
+            2,
+            figsize=(8, 4),
+            sharex=True,
+            sharey=True,
+            constrained_layout=True,
+        )
+        image = axes[0].imshow(
+            rate.T,
+            origin="lower",
+            cmap="viridis",
+            interpolation="nearest",
+        )
+        axes[0].set_title("Rate map")
+        fig.colorbar(image, ax=axes[0], label="Firing rate")
+        axes[1].imshow(
+            rate.T,
+            origin="lower",
+            cmap="gray",
+            interpolation="nearest",
+        )
+        axes[1].imshow(
+            np.ma.masked_equal(measured_labels.T, 0),
+            origin="lower",
+            cmap="tab20",
+            interpolation="nearest",
+            alpha=0.7,
+            vmin=0.5,
+            vmax=field_labels.max() + 0.5,
+        )
+        peak_x, peak_y = np.nonzero(peaks)
+        axes[1].scatter(
+            peak_x,
+            peak_y,
+            marker="+",
+            color="red",
+            s=25,
+            label="Local peaks",
+        )
+        axes[1].set_title(f"Measured regions ({thresh:.0%} of local peak)")
+        axes[1].legend(frameon=False, fontsize="small")
+        for ax in axes:
+            ax.set(xlabel="x (bins)", ylabel="y (bins)")
+        fig.suptitle(f"Fields: {field_count} | Mean diameter: {mean_diameter:.1f}")
+        plt.show()
+        plt.close(fig)
+    return field_count, mean_diameter
 
 
 def _as_array(x: ArrayLike) -> np.ndarray:
