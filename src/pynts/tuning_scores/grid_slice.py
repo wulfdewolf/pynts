@@ -5,9 +5,10 @@ from itertools import product
 import numpy as np
 import pandas as pd
 import pynapple as nap
-from pynts.smoothing import gaussian_filter_nan
 from scipy.optimize import lsq_linear, minimize
 from scipy.signal import find_peaks
+
+from pynts.smoothing import gaussian_filter_nan
 
 _SQRT3 = np.sqrt(3.0)
 
@@ -299,7 +300,7 @@ def compute_grid_slice(
     n_spacing_starts: int = 12,
     is_shuffle: bool = False,
     plot: bool = False,
-    trial_window: int = 30,
+    trial_window: int = 60,
     trial_start: int | None = None,
 ) -> dict:
     """Select a stable trial block, then split it for fitting and evaluation."""
