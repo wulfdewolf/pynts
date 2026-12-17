@@ -321,7 +321,23 @@ def compute_grid_slice(
     track_length = bounds[1] - bounds[0]
     bins = int(track_length / bin_size)
 
+    bin_edges = np.linspace(bounds[0], bounds[1], bins + 1)
+    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+
     def compute_rate(epochs: nap.IntervalSet) -> tuple[np.ndarray, np.ndarray]:
+        empty_rate = np.full(bins, np.nan)
+
+        if len(epochs) == 0:
+            return bin_centers.copy(), empty_rate
+
+        features = session["P"].restrict(epochs)
+        if len(features) < 2:
+            return bin_centers.copy(), empty_rate
+
+        # Sampling-rate estimation needs a within-epoch timestamp difference.
+        if len(features.time_diff(epochs=epochs)) == 0:
+            return bin_centers.copy(), empty_rate
+
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore",
@@ -330,7 +346,7 @@ def compute_grid_slice(
             )
             tc = nap.compute_tuning_curves(
                 cluster,
-                session["P"],
+                features,
                 bins=bins,
                 range=bounds,
                 epochs=epochs,
